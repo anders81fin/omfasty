@@ -8,7 +8,8 @@ Usage:
                                    (not in the future, not before the previous
                                    fast ended, at most 14 days back)
   fasting-cli.py stop              end the current fast, log it to history,
-                                   and open the eating window
+                                   and open the eating window; under 12h it
+                                   is dropped, as with idle
   fasting-cli.py idle              stop whatever is counting WITHOUT logging
                                    anything: discards a running fast, or closes
                                    the eating window
@@ -37,7 +38,9 @@ LOCK_NAME = "lock"
 NUDGE_KEEP_SECONDS = 172800
 NUDGE_KINDS = ("fast", "eating")
 RECENT_COUNT = 3
-RECENT_MIN_HOURS = 12.0
+# Anything shorter is not a fast: it is not logged, and entries like it that
+# are already in the history are ignored.
+MIN_FAST_HOURS = 12.0
 LONGEST_COUNT = 3
 DEFAULT_TARGET_HOURS = 16.0
 
@@ -359,7 +362,7 @@ def _history_entry(entry):
     end = _number(entry.get("end"), 0, MAX_TIMESTAMP)
     target = _number(entry.get("targetHours"), 0.0, MAX_TARGET_HOURS)
     actual = _number(entry.get("actualHours"), 0.0, MAX_TIMESTAMP / 3600.0)
-    if None in (start, end, target, actual):
+    if None in (start, end, target, actual) or actual < MIN_FAST_HOURS:
         return None
     return {"start": int(start), "end": int(end), "targetHours": target, "actualHours": actual}
 
@@ -390,10 +393,8 @@ def compute_streak(entries):
     return streak
 
 
-def recent_long_fasts(entries):
-    long_enough = [e for e in entries if e.get("actualHours", 0) >= RECENT_MIN_HOURS]
-    long_enough.sort(key=lambda e: e.get("end", 0), reverse=True)
-    return long_enough[:RECENT_COUNT]
+def recent_fasts(entries):
+    return sorted(entries, key=lambda e: e.get("end", 0), reverse=True)[:RECENT_COUNT]
 
 
 def longest_fasts(entries):
@@ -459,18 +460,23 @@ def cmd_stop():
     state = load_state()
     if state["fasting"]:
         now = int(time.time())
-        actual_hours = round((now - state["startedAt"]) / 3600.0, 2)
-        append_history({
-            "start": state["startedAt"],
-            "end": now,
-            "targetHours": state["targetHours"],
-            "actualHours": actual_hours,
-        })
+        started = state["startedAt"]
+        actual_hours = round((now - started) / 3600.0, 2)
         state["fasting"] = False
         state["startedAt"] = 0
-        # Ending a fast is what opens the eating window, so this is the one
-        # transition that deliberately leaves idle off.
-        state["idle"] = False
+        if actual_hours >= MIN_FAST_HOURS:
+            append_history({
+                "start": started,
+                "end": now,
+                "targetHours": state["targetHours"],
+                "actualHours": actual_hours,
+            })
+            # Ending a fast is what opens the eating window, so this is the one
+            # transition that deliberately leaves idle off.
+            state["idle"] = False
+        else:
+            # Too short to count: the same outcome as discarding it.
+            state["idle"] = True
         save_state(state)
     cmd_status()
 
@@ -501,7 +507,7 @@ def cmd_status():
         "idle": state["idle"],
         "streak": compute_streak(entries),
         "lastEnd": entries[-1]["end"] if entries else 0,
-        "history": recent_long_fasts(entries),
+        "history": recent_fasts(entries),
         "longestHistory": longest_fasts(entries),
     }))
 

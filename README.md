@@ -13,7 +13,8 @@ An intermittent-fasting timer for the [Omarchy](https://omarchy.org) shell bar. 
 - **Stop whenever you like** — the clock is not a one-way street. "Discard" abandons a running fast without writing it to history (so a mistaken start cannot pad your streak), and "Stop" closes the eating window. Either leaves the pill quiet until you start the next fast.
 - **Progress bar** and a **streak counter** for fasts that hit their target.
 - **Physiology-stage commentary** — a tongue-in-cheek line that updates through the fast (blood sugar, glycogen, the metabolic switch, ketosis, autophagy) and through the eating window (fueling up, window closing, into overtime). Not medical advice — it's a bar widget, not a lab.
-- **Recent history** — the last three completed fasts of at least 12h, with actual vs. target hours.
+- **Only real fasts count** — a fast ended before 12h is not saved: "End fast" then behaves like "Discard", and it affects neither the history, the streak nor the eating window.
+- **Recent history** — the last three completed fasts, with actual vs. target hours.
 - **Longest fasts** — the three longest fasts ever measured, regardless of when they happened.
 - **Hourly nudges** — a desktop notification every hour on the clock, both while fasting (a short encouragement) and during the eating window (a reminder to eat before the next fast starts). Requires `notify-send` and a running notification daemon; silently skipped if neither is available.
 

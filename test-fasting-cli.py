@@ -45,6 +45,11 @@ def run(home, *args, expect_ok=True, timeout=10):
     return p
 
 
+def backdate(home, hours=13):
+    """Move the running fast's start back, so that ending it logs it."""
+    run(home, "started", str(int(time.time()) - hours * 3600))
+
+
 def strict_json(text):
     """json.loads, but NaN/Infinity are errors -- as they are to QML."""
     def reject(c):
@@ -139,6 +144,7 @@ with tempfile.TemporaryDirectory() as home:
     os.symlink(target, os.path.join(d, "history.jsonl"))
 
     run(home, "start", "16")
+    backdate(home)
     p = run(home, "stop", expect_ok=False)
     with open(target) as f:
         check("a symlinked history is not appended through", f.read(), "ORIGINAL\n")
@@ -198,6 +204,7 @@ with tempfile.TemporaryDirectory() as home:
         p = run(home, "status", expect_ok=False, timeout=5)
         check("a fifo state/history does not hang status", p.returncode, 0)
         run(home, "start", "16", timeout=5)
+        backdate(home)
         p = run(home, "stop", expect_ok=False, timeout=5)
         check("a fifo history does not hang stop", p.returncode, 1)
         no_traceback("  ...and fails cleanly", p)
@@ -214,6 +221,7 @@ with tempfile.TemporaryDirectory() as home:
         f.write("ORIGINAL\n")
     os.link(outside, os.path.join(d, "history.jsonl"))
     run(home, "start", "16")
+    backdate(home)
     p = run(home, "stop", expect_ok=False)
     with open(outside) as f:
         check("a hard-linked history is not appended through", f.read(), "ORIGINAL\n")
@@ -326,6 +334,7 @@ with tempfile.TemporaryDirectory() as home:
     check("a discarded fast leaves no streak", out["streak"], 0)
 
     run(home, "start", "16")
+    backdate(home)
     out = json.loads(run(home, "stop").stdout)
     check("stop logs and opens the eating window",
           (out["idle"], out["lastEnd"] > 0), (False, True))
@@ -368,7 +377,7 @@ with tempfile.TemporaryDirectory() as home:
 
     run(home, "start", "16")
     now = int(time.time())
-    earlier = now - 5 * 3600
+    earlier = now - 13 * 3600
     out = strict_json(run(home, "started", str(earlier)).stdout)
     check("start time can be moved back", (out["startedAt"], out["targetHours"]), (earlier, 16.0))
 
@@ -383,13 +392,13 @@ with tempfile.TemporaryDirectory() as home:
     run(home, "nudge", "fast", "3", "t", "b")
     nudges = os.path.join(state_dir(home), "nudges")
     check("a nudge for the wrong hour claims no marker", os.path.exists(nudges) and os.listdir(nudges) != [], False)
-    run(home, "nudge", "fast", "5", "t", "b")
-    check("  ...the current hour does", os.listdir(nudges), ["fast-%d-5" % earlier])
+    run(home, "nudge", "fast", "13", "t", "b")
+    check("  ...the current hour does", os.listdir(nudges), ["fast-%d-13" % earlier])
 
     run(home, "stop")
     with open(os.path.join(state_dir(home), "history.jsonl")) as f:
         entry = json.loads(f.readline())
-    check("stop measures from the edited start", (entry["start"], entry["actualHours"]), (earlier, 5.0))
+    check("stop measures from the edited start", (entry["start"], entry["actualHours"]), (earlier, 13.0))
 
     run(home, "start", "16")
     refused("a start before the last fast ended is refused", home, str(entry["end"] - 120))
@@ -422,6 +431,7 @@ with tempfile.TemporaryDirectory() as home:
 # 12. A lagging bar cannot send an eating nudge once the next fast has started.
 with tempfile.TemporaryDirectory() as home:
     run(home, "start", "16")
+    backdate(home)
     run(home, "stop")
     with open(os.path.join(state_dir(home), "history.jsonl")) as f:
         entry = json.loads(f.readline())
@@ -430,6 +440,23 @@ with tempfile.TemporaryDirectory() as home:
     run(home, "start", "16")
     run(home, "nudge", "eating", "1", "t", "b")
     check("no eating nudge during a fast", os.path.exists(os.path.join(state_dir(home), "nudges")), False)
+
+# 13. Fasts under 12h are not fasts.
+with tempfile.TemporaryDirectory() as home:
+    run(home, "start", "16")
+    backdate(home, 11)
+    out = strict_json(run(home, "stop").stdout)
+    check("a fast under 12h is not logged", history_lines(home), 0)
+    check("  ...and opens no eating window", (out["fasting"], out["idle"], out["lastEnd"]), (False, True, 0))
+
+    short = {"start": 1, "end": int(time.time()) - 60, "targetHours": 16.0, "actualHours": 0.04}
+    with open(os.path.join(state_dir(home), "history.jsonl"), "w") as f:
+        f.write(json.dumps(short) + "\n")
+    run(home, "start", "16")
+    earlier = int(time.time()) - 3600
+    out = strict_json(run(home, "started", str(earlier)).stdout)
+    check("an old short entry does not limit the start", out["startedAt"], earlier)
+    check("  ...and is not shown", (out["lastEnd"], out["history"], out["longestHistory"]), (0, [], []))
 
 print()
 if failures:
