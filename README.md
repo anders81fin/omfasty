@@ -9,6 +9,7 @@ An intermittent-fasting timer for the [Omarchy](https://omarchy.org) shell bar. 
 - **Bar pill** showing elapsed time next to an icon that changes with state: utensils while eating, utensils struck through while fasting, a checkmark once the target is hit.
 - **Fasting : eating ratio presets** — 14:10, 16:8, 18:6, 20:4, 22:2, and UMAD? (24:0, the joke option).
 - **Eating-window tracking** — once a fast ends, the same pill counts up the time since, against the eating-window target implied by the ratio you picked (`24 - fasting hours`).
+- **Fix the start time** — forgot to press the button? While fasting, the pencil next to "Started" lets you type the real time (`HH:MM`). The nearest such moment to the current start is previewed before you save, and the arrows beside it step to an earlier or later day; it cannot be in the future, before your previous fast ended, or more than 14 days back.
 - **Stop whenever you like** — the clock is not a one-way street. "Discard" abandons a running fast without writing it to history (so a mistaken start cannot pad your streak), and "Stop" closes the eating window. Either leaves the pill quiet until you start the next fast.
 - **Progress bar** and a **streak counter** for fasts that hit their target.
 - **Physiology-stage commentary** — a tongue-in-cheek line that updates through the fast (blood sugar, glycogen, the metabolic switch, ketosis, autophagy) and through the eating window (fueling up, window closing, into overtime). Not medical advice — it's a bar widget, not a lab.
