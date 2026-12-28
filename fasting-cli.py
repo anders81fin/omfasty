@@ -1,11 +1,15 @@
 #!/usr/bin/env python3
-"""State + history backend for the anko11.fasting Omarchy plugin.
+"""State + history backend for the anders81fin.omfasty Omarchy plugin.
 
 Usage:
   fasting-cli.py start <hours>     start a fast (no-op if already fasting)
   fasting-cli.py target <hours>    change the target of an in-progress fast
+  fasting-cli.py started <epoch>   correct when the in-progress fast began
+                                   (not in the future, not before the previous
+                                   fast ended, at most 14 days back)
   fasting-cli.py stop              end the current fast, log it to history,
-                                   and open the eating window
+                                   and open the eating window; under 12h it
+                                   is dropped, as with idle
   fasting-cli.py idle              stop whatever is counting WITHOUT logging
                                    anything: discards a running fast, or closes
                                    the eating window
@@ -13,6 +17,8 @@ Usage:
   fasting-cli.py nudge <kind> <hour> <title> <body>
                                    send an hourly nudge, at most once per hour
 """
+import contextlib
+import fcntl
 import json
 import math
 import os
@@ -28,10 +34,13 @@ STATE_DIR_PARTS = (".local", "state", "omarchy-fasting")
 STATE_NAME = "state.json"
 HISTORY_NAME = "history.jsonl"
 NUDGE_NAME = "nudges"
+LOCK_NAME = "lock"
 NUDGE_KEEP_SECONDS = 172800
 NUDGE_KINDS = ("fast", "eating")
 RECENT_COUNT = 3
-RECENT_MIN_HOURS = 12.0
+# Anything shorter is not a fast: it is not logged, and entries like it that
+# are already in the history are ignored.
+MIN_FAST_HOURS = 12.0
 LONGEST_COUNT = 3
 DEFAULT_TARGET_HOURS = 16.0
 
@@ -50,6 +59,8 @@ MAX_HISTORY_BYTES = 4 * 1024 * 1024
 MAX_TARGET_HOURS = 24.0 * 14
 MAX_TIMESTAMP = 2 ** 53
 MAX_NUDGE_HOUR = 24 * 365
+# How far back the start of a running fast may be moved.
+MAX_BACKDATE_SECONDS = 14 * 86400
 
 # notify-send by absolute path, so the nudge does not run whatever a PATH
 # entry happens to provide under that name. First one that exists wins.
@@ -266,6 +277,22 @@ def _append_line(dir_fd, name, line):
         os.fsync(f.fileno())
 
 
+@contextlib.contextmanager
+def _locked():
+    """Hold the state lock for one read-modify-write.
+
+    Each monitor's bar and any terminal run their own process. Without this, a
+    command that loaded the state before another one ended the fast would save
+    its stale copy afterwards and bring the fast back.
+    """
+    fd, _ = _open_regular(state_dir_fd(), LOCK_NAME, os.O_RDWR | os.O_CREAT)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        yield
+    finally:
+        os.close(fd)
+
+
 def _number(value, low, high):
     """`value` as a float if it is a finite JSON number in [low, high], else None.
 
@@ -335,7 +362,7 @@ def _history_entry(entry):
     end = _number(entry.get("end"), 0, MAX_TIMESTAMP)
     target = _number(entry.get("targetHours"), 0.0, MAX_TARGET_HOURS)
     actual = _number(entry.get("actualHours"), 0.0, MAX_TIMESTAMP / 3600.0)
-    if None in (start, end, target, actual):
+    if None in (start, end, target, actual) or actual < MIN_FAST_HOURS:
         return None
     return {"start": int(start), "end": int(end), "targetHours": target, "actualHours": actual}
 
@@ -366,10 +393,8 @@ def compute_streak(entries):
     return streak
 
 
-def recent_long_fasts(entries):
-    long_enough = [e for e in entries if e.get("actualHours", 0) >= RECENT_MIN_HOURS]
-    long_enough.sort(key=lambda e: e.get("end", 0), reverse=True)
-    return long_enough[:RECENT_COUNT]
+def recent_fasts(entries):
+    return sorted(entries, key=lambda e: e.get("end", 0), reverse=True)[:RECENT_COUNT]
 
 
 def longest_fasts(entries):
@@ -394,22 +419,64 @@ def cmd_target(hours):
     cmd_status()
 
 
+class Rejected(Exception):
+    """A command that is refused and must leave the state untouched."""
+
+
+def cmd_started(value):
+    """Move the start of the running fast to the absolute time `value`.
+
+    Unlike the hour counts there is no default to fall back on: a start time
+    that cannot be honoured changes nothing. An absolute time, not an offset,
+    so that a repeated call cannot move the start twice.
+    """
+    try:
+        start = int(value)
+    except ValueError:
+        raise Rejected("not a timestamp: %r" % value)
+
+    state = load_state()
+    if not state["fasting"]:
+        raise Rejected("no fast is running")
+
+    # The widget edits whole minutes; the stored times have seconds. The same
+    # minute as now stored is no change, and must not be range checked: a fast
+    # already older than the limit would otherwise be refused.
+    if start // 60 != state["startedAt"] // 60:
+        entries = read_history()
+        last_end = entries[-1]["end"] if entries else 0
+        # Likewise the minute the previous fast ended in means "when it ended".
+        if start < last_end and start // 60 == last_end // 60:
+            start = last_end
+        now = int(time.time())
+        if not max(last_end, now - MAX_BACKDATE_SECONDS) <= start <= now:
+            raise Rejected("start time is out of range")
+        state["startedAt"] = start
+        save_state(state)
+    cmd_status()
+
+
 def cmd_stop():
     state = load_state()
     if state["fasting"]:
         now = int(time.time())
-        actual_hours = round((now - state["startedAt"]) / 3600.0, 2)
-        append_history({
-            "start": state["startedAt"],
-            "end": now,
-            "targetHours": state["targetHours"],
-            "actualHours": actual_hours,
-        })
+        started = state["startedAt"]
+        actual_hours = round((now - started) / 3600.0, 2)
         state["fasting"] = False
         state["startedAt"] = 0
-        # Ending a fast is what opens the eating window, so this is the one
-        # transition that deliberately leaves idle off.
-        state["idle"] = False
+        if actual_hours >= MIN_FAST_HOURS:
+            append_history({
+                "start": started,
+                "end": now,
+                "targetHours": state["targetHours"],
+                "actualHours": actual_hours,
+            })
+            # Ending a fast is what opens the eating window, so this is the one
+            # transition that deliberately leaves idle off.
+            state["idle"] = False
+        else:
+            # Too short to count: the same outcome as discarding it.
+            state["idle"] = True
         save_state(state)
     cmd_status()
 
@@ -440,7 +507,7 @@ def cmd_status():
         "idle": state["idle"],
         "streak": compute_streak(entries),
         "lastEnd": entries[-1]["end"] if entries else 0,
-        "history": recent_long_fasts(entries),
+        "history": recent_fasts(entries),
         "longestHistory": longest_fasts(entries),
     }))
 
@@ -489,7 +556,7 @@ def cmd_nudge(kind, hour, title, body):
     # it from a 1s tick, and the user may stop the counter in between. Checking
     # here rather than trusting the caller also covers the second bar instance
     # on a multi-monitor desktop, which may not have seen the new state yet.
-    if state["idle"] or (kind == "fast" and not state["fasting"]):
+    if state["idle"] or state["fasting"] != (kind == "fast"):
         return
 
     if kind == "fast":
@@ -497,6 +564,12 @@ def cmd_nudge(kind, hour, title, body):
     else:
         entries = read_history()
         anchor = entries[-1].get("end", 0) if entries else 0
+
+    # Another monitor's bar can lag behind an edited start time and ask for an
+    # hour that is not the current one. Sending it would be wrong, and would
+    # claim the marker the real nudge needs later.
+    if hour != int((time.time() - anchor) // 3600):
+        return
 
     nudge_fd = _open_owned_dir(NUDGE_NAME, state_dir_fd())
     try:
@@ -546,13 +619,23 @@ def main():
         return
     cmd = argv[0]
     if cmd == "start":
-        cmd_start(parse_hours(argv, 1))
+        with _locked():
+            cmd_start(parse_hours(argv, 1))
     elif cmd == "target":
-        cmd_target(parse_hours(argv, 1))
+        with _locked():
+            cmd_target(parse_hours(argv, 1))
+    elif cmd == "started":
+        if len(argv) < 2:
+            sys.stderr.write("usage: started <epoch>\n")
+            sys.exit(1)
+        with _locked():
+            cmd_started(argv[1])
     elif cmd == "stop":
-        cmd_stop()
+        with _locked():
+            cmd_stop()
     elif cmd == "idle":
-        cmd_idle()
+        with _locked():
+            cmd_idle()
     elif cmd == "status":
         cmd_status()
     elif cmd == "nudge":
@@ -575,7 +658,7 @@ def run():
     # so it simply keeps its last known state rather than rendering a traceback.
     try:
         main()
-    except StateDirError as e:
+    except (StateDirError, Rejected) as e:
         sys.stderr.write("fasting-cli: %s\n" % e)
         sys.exit(1)
 

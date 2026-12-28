@@ -9,11 +9,13 @@ ordinary start/stop/idle behaviour so the hardening cannot quietly break it.
 No dependencies and no test runner: this has to be runnable by anyone
 reviewing the plugin, on a stock Python.
 """
+import fcntl
 import json
 import os
 import subprocess
 import sys
 import tempfile
+import time
 
 CLI = os.path.join(os.path.dirname(os.path.abspath(__file__)), "fasting-cli.py")
 failures = []
@@ -29,6 +31,7 @@ m = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(m)
 home = sys.argv[2]
 m._home_dir = lambda: home
+m.NOTIFY_SEND_PATHS = ()  # no real desktop notifications from the tests
 sys.argv = [sys.argv[1]] + sys.argv[3:]
 m.run()
 """
@@ -40,6 +43,11 @@ def run(home, *args, expect_ok=True, timeout=10):
     if expect_ok and p.returncode != 0:
         raise SystemExit("CLI failed on %s: %s" % (args, p.stderr))
     return p
+
+
+def backdate(home, hours=13):
+    """Move the running fast's start back, so that ending it logs it."""
+    run(home, "started", str(int(time.time()) - hours * 3600))
 
 
 def strict_json(text):
@@ -136,6 +144,7 @@ with tempfile.TemporaryDirectory() as home:
     os.symlink(target, os.path.join(d, "history.jsonl"))
 
     run(home, "start", "16")
+    backdate(home)
     p = run(home, "stop", expect_ok=False)
     with open(target) as f:
         check("a symlinked history is not appended through", f.read(), "ORIGINAL\n")
@@ -154,7 +163,12 @@ with tempfile.TemporaryDirectory() as home:
     os.utime(link, (old, old), follow_symlinks=False)
 
     run(home, "start", "16")
+    run(home, "started", str(int(time.time()) - 2 * 3600 - 30))
+    stale = os.path.join(nudges, "fast-2-2")
+    open(stale, "w").close()
+    os.utime(stale, (old, old))
     run(home, "nudge", "fast", "2", "t", "b")
+    check("prune runs and removes a stale marker", os.path.exists(stale), False)
 
     check("prune does not delete through a symlink", os.path.exists(victim), True)
     check("  ...and leaves the symlink itself alone", os.path.islink(link), True)
@@ -190,6 +204,7 @@ with tempfile.TemporaryDirectory() as home:
         p = run(home, "status", expect_ok=False, timeout=5)
         check("a fifo state/history does not hang status", p.returncode, 0)
         run(home, "start", "16", timeout=5)
+        backdate(home)
         p = run(home, "stop", expect_ok=False, timeout=5)
         check("a fifo history does not hang stop", p.returncode, 1)
         no_traceback("  ...and fails cleanly", p)
@@ -206,6 +221,7 @@ with tempfile.TemporaryDirectory() as home:
         f.write("ORIGINAL\n")
     os.link(outside, os.path.join(d, "history.jsonl"))
     run(home, "start", "16")
+    backdate(home)
     p = run(home, "stop", expect_ok=False)
     with open(outside) as f:
         check("a hard-linked history is not appended through", f.read(), "ORIGINAL\n")
@@ -318,6 +334,7 @@ with tempfile.TemporaryDirectory() as home:
     check("a discarded fast leaves no streak", out["streak"], 0)
 
     run(home, "start", "16")
+    backdate(home)
     out = json.loads(run(home, "stop").stdout)
     check("stop logs and opens the eating window",
           (out["idle"], out["lastEnd"] > 0), (False, True))
@@ -339,6 +356,107 @@ with tempfile.TemporaryDirectory() as home:
         json.dump({"fasting": False, "startedAt": 0, "targetHours": 16.0}, f)
     out = json.loads(run(home, "status").stdout)
     check("a legacy state file is not treated as idle", out["idle"], False)
+
+# 10. Correcting the start time of a running fast.
+def state_of(home):
+    with open(os.path.join(state_dir(home), "state.json")) as f:
+        return json.load(f)
+
+
+def refused(label, home, value):
+    before = state_of(home)
+    p = run(home, "started", value, expect_ok=False)
+    check(label, (p.returncode, state_of(home)), (1, before))
+    no_traceback("  ...without a traceback", p)
+
+
+with tempfile.TemporaryDirectory() as home:
+    run(home, "status")
+    p = run(home, "started", str(int(time.time()) - 60), expect_ok=False)
+    check("start time is not editable without a fast", p.returncode, 1)
+
+    run(home, "start", "16")
+    now = int(time.time())
+    earlier = now - 13 * 3600
+    out = strict_json(run(home, "started", str(earlier)).stdout)
+    check("start time can be moved back", (out["startedAt"], out["targetHours"]), (earlier, 16.0))
+
+    out = strict_json(run(home, "started", str(earlier // 60 * 60)).stdout)
+    check("the same minute changes nothing", out["startedAt"], earlier)
+
+    refused("a future start is refused", home, str(now + 3600))
+    refused("a start over 14 days back is refused", home, str(now - 15 * 86400))
+    for bad in ("nan", "inf", "soon", "1.5", "", "9" * 300):
+        refused("start time %-10r is refused" % bad[:10], home, bad)
+
+    run(home, "nudge", "fast", "3", "t", "b")
+    nudges = os.path.join(state_dir(home), "nudges")
+    check("a nudge for the wrong hour claims no marker", os.path.exists(nudges) and os.listdir(nudges) != [], False)
+    run(home, "nudge", "fast", "13", "t", "b")
+    check("  ...the current hour does", os.listdir(nudges), ["fast-%d-13" % earlier])
+
+    run(home, "stop")
+    with open(os.path.join(state_dir(home), "history.jsonl")) as f:
+        entry = json.loads(f.readline())
+    check("stop measures from the edited start", (entry["start"], entry["actualHours"]), (earlier, 13.0))
+
+    run(home, "start", "16")
+    refused("a start before the last fast ended is refused", home, str(entry["end"] - 120))
+    # Put both ends mid-minute so the clamp does not depend on when this runs.
+    end = (int(time.time()) - 7200) // 60 * 60 + 30
+    with open(os.path.join(state_dir(home), "history.jsonl"), "w") as f:
+        f.write(json.dumps(dict(entry, start=end - 3600, end=end)) + "\n")
+    out = strict_json(run(home, "started", str(end - 30)).stdout)
+    check("the minute the last fast ended clamps to it", out["startedAt"], end)
+
+# 11. Commands that write the state wait for each other.
+with tempfile.TemporaryDirectory() as home:
+    run(home, "start", "16")
+    lock = os.path.join(state_dir(home), "lock")
+    with open(lock, "a") as holder:
+        fcntl.flock(holder, fcntl.LOCK_EX)
+        waiting = []
+        for args in (["stop"], ["idle"], ["target", "20"], ["start", "16"], ["started", "1"]):
+            p = subprocess.Popen([sys.executable, "-c", SHIM, CLI, home, *args],
+                                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            try:
+                p.wait(timeout=0.5)
+            except subprocess.TimeoutExpired:
+                waiting.append(args[0])
+                p.kill()
+                p.wait()
+        check("writers wait for the state lock", waiting, ["stop", "idle", "target", "start", "started"])
+        check("status does not", run(home, "status", timeout=5).returncode, 0)
+
+# 12. A lagging bar cannot send an eating nudge once the next fast has started.
+with tempfile.TemporaryDirectory() as home:
+    run(home, "start", "16")
+    backdate(home)
+    run(home, "stop")
+    with open(os.path.join(state_dir(home), "history.jsonl")) as f:
+        entry = json.loads(f.readline())
+    with open(os.path.join(state_dir(home), "history.jsonl"), "w") as f:
+        f.write(json.dumps(dict(entry, end=int(time.time()) - 3600 - 30)) + "\n")
+    run(home, "start", "16")
+    run(home, "nudge", "eating", "1", "t", "b")
+    check("no eating nudge during a fast", os.path.exists(os.path.join(state_dir(home), "nudges")), False)
+
+# 13. Fasts under 12h are not fasts.
+with tempfile.TemporaryDirectory() as home:
+    run(home, "start", "16")
+    backdate(home, 11)
+    out = strict_json(run(home, "stop").stdout)
+    check("a fast under 12h is not logged", history_lines(home), 0)
+    check("  ...and opens no eating window", (out["fasting"], out["idle"], out["lastEnd"]), (False, True, 0))
+
+    short = {"start": 1, "end": int(time.time()) - 60, "targetHours": 16.0, "actualHours": 0.04}
+    with open(os.path.join(state_dir(home), "history.jsonl"), "w") as f:
+        f.write(json.dumps(short) + "\n")
+    run(home, "start", "16")
+    earlier = int(time.time()) - 3600
+    out = strict_json(run(home, "started", str(earlier)).stdout)
+    check("an old short entry does not limit the start", out["startedAt"], earlier)
+    check("  ...and is not shown", (out["lastEnd"], out["history"], out["longestHistory"]), (0, [], []))
 
 print()
 if failures:

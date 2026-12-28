@@ -50,6 +50,24 @@ Panel {
   property int lastEnd: 0
   property int nowEpoch: Math.floor(Date.now() / 1000)
 
+  // Editing the start of a running fast. The draft is separate from startedAt
+  // so that the periodic status refresh cannot overwrite what is being typed.
+  property bool editingStart: false
+  property string startDraft: ""
+  property bool startSaveFailed: false
+  // Same limit as fasting-cli.py.
+  readonly property int maxBackdateSeconds: 14 * 86400
+  // The moments the typed clock time can stand for, and which one is the
+  // default. startShift is how many of them the arrows have stepped away.
+  readonly property var startOptions: editingStart
+    ? startCandidates(startDraft, startedAt, lastEnd, nowEpoch) : ({ list: [], pick: 0 })
+  property int startShift: 0
+  readonly property int startIndex: startOptions.pick + startShift
+  // The moment the draft stands for, or 0 if it cannot be used.
+  readonly property int draftStart: startOptions.list[startIndex] || 0
+  // An action clicked while the previous one was still running.
+  property var queuedAction: null
+
   // Highest whole-hour mark already notified for, so the hourly nudge
   // fires once per boundary instead of once per second. Reset whenever a
   // new fast or eating window starts, seeded to the current progress (not
@@ -71,6 +89,124 @@ Panel {
     var h = Math.floor(totalMinutes / 60)
     var m = totalMinutes % 60
     return h + ":" + (m < 10 ? "0" : "") + m
+  }
+
+  // "HH:MM" -> every moment with that clock time that could be the start, in
+  // order: not in the future, not before the previous fast ended, not too far
+  // back. `pick` is the current start if that already reads the same -- saving
+  // an untouched draft must never move it, however old it is or whichever side
+  // of a DST change it is on -- and otherwise the one nearest to it.
+  // Built from local date fields, not by adding 86400 s, because of DST.
+  function startCandidates(text, current, previousEnd, now) {
+    var none = { list: [], pick: 0 }
+    var m = /^\s*(\d{1,2})[:.](\d{2})\s*$/.exec(text)
+    if (!m) return none
+    var hour = Number(m[1])
+    var minute = Number(m[2])
+    if (hour > 23 || minute > 59) return none
+
+    function reads(epoch) {
+      var d = new Date(epoch * 1000)
+      return d.getHours() === hour && d.getMinutes() === minute
+    }
+
+    var earliest = Math.max(previousEnd, now - maxBackdateSeconds)
+    var today = new Date(now * 1000)
+    var list = []
+    for (var back = 15; back >= 0; back--) {
+      var first = Math.floor(new Date(today.getFullYear(), today.getMonth(), today.getDate() - back, hour, minute).getTime() / 1000)
+      // The hour repeated in autumn happens twice; look on both sides, as
+      // which of the two Date picks is up to the engine.
+      var around = [first - 3600, first, first + 3600]
+      for (var i = 0; i < around.length; i++) {
+        var candidate = around[i]
+        if (!reads(candidate) || Math.floor(candidate / 60) === Math.floor(current / 60)) continue
+        if (candidate < previousEnd && Math.floor(candidate / 60) === Math.floor(previousEnd / 60))
+          candidate = previousEnd
+        if (candidate >= earliest && candidate <= now) list.push(candidate)
+      }
+    }
+
+    var unchanged = reads(current)
+    if (unchanged) list.push(current)
+    list.sort(function(x, y) { return x - y })
+
+    var pick = 0
+    for (var j = 1; j < list.length; j++)
+      if (Math.abs(list[j] - current) < Math.abs(list[pick] - current)) pick = j
+    return { list: list, pick: pick }
+  }
+
+  function dayLabel(epoch) {
+    var then = new Date(epoch * 1000)
+    var now = new Date(nowEpoch * 1000)
+    var days = Math.round((new Date(now.getFullYear(), now.getMonth(), now.getDate())
+      - new Date(then.getFullYear(), then.getMonth(), then.getDate())) / 86400000)
+    if (days === 0) return "today"
+    if (days === 1) return "yesterday"
+    return Qt.formatDate(then, "d.M.")
+  }
+
+  function clockLabel(epoch) {
+    return Qt.formatTime(new Date(epoch * 1000), "HH:mm")
+  }
+
+  function beginEditStart() {
+    startDraft = clockLabel(startedAt)
+    startShift = 0
+    startSaveFailed = false
+    editingStart = true
+    Qt.callLater(function() {
+      startField.text = root.startDraft
+      startField.selectAll()
+      startField.forceActiveFocus()
+    })
+  }
+
+  function cancelEditStart() {
+    if (!editingStart) return
+    editingStart = false
+    Qt.callLater(function() { keyCatcher.forceActiveFocus() })
+  }
+
+  // The editor stays open until a status reply carries the new start.
+  function saveStart() {
+    if (draftStart === 0 || startProc.running) return
+    if (draftStart === startedAt) {
+      cancelEditStart()
+      return
+    }
+    startSaveFailed = false
+    runAction(["started", String(draftStart)])
+  }
+
+  // All state changes share one Process, and setting running on a busy one
+  // does nothing, so a click made meanwhile is held and run afterwards.
+  function runAction(args) {
+    if (startProc.running) {
+      queuedAction = args
+      return
+    }
+    startProc.command = [root.scriptPath()].concat(args)
+    startProc.running = true
+  }
+
+  function runQueuedAction() {
+    var args = queuedAction
+    queuedAction = null
+    if (args) runAction(args)
+  }
+
+  function hoursSince(epoch) {
+    return Math.floor(Math.max(0, Date.now() / 1000 - epoch) / 3600)
+  }
+
+  // Mark every hour already passed as notified. Computed from the stored
+  // values rather than from elapsedHours and friends, which may not have been
+  // re-evaluated yet: a stale, larger value would swallow the next nudges.
+  function reseedNudges() {
+    lastNotifiedFastHour = fasting ? hoursSince(startedAt) : 0
+    lastNotifiedEatingHour = !fasting && !idle && lastEnd > 0 ? hoursSince(lastEnd) : 0
   }
 
   // Tongue-in-cheek physiology timeline. Hour thresholds are the usual
@@ -175,18 +311,15 @@ Panel {
   }
 
   function start(hours) {
-    startProc.command = [root.scriptPath(), "start", String(hours)]
-    startProc.running = true
+    runAction(["start", String(hours)])
   }
 
   function setTarget(hours) {
-    startProc.command = [root.scriptPath(), "target", String(hours)]
-    startProc.running = true
+    runAction(["target", String(hours)])
   }
 
   function stop() {
-    startProc.command = [root.scriptPath(), "stop"]
-    startProc.running = true
+    runAction(["stop"])
   }
 
   // Stop the clock without recording anything — discards a running fast, or
@@ -194,28 +327,32 @@ Panel {
   // ending a fast should stay the easy path, and losing a 20h fast to a
   // mis-tap should not.
   function stopCounter() {
-    startProc.command = [root.scriptPath(), "idle"]
-    startProc.running = true
+    runAction(["idle"])
   }
 
   Component.onCompleted: refresh()
 
-  onOpenedChanged: if (opened) refresh()
+  onOpenedChanged: {
+    if (opened) refresh()
+    else cancelEditStart()
+  }
+
+  onFastingChanged: if (!fasting) cancelEditStart()
 
   // Seed the "already notified up to here" marks to the current progress
   // rather than 0 whenever a fresh fast/eating-window shows up in a status
   // reply (fast just started, fast just ended, or the shell just restarted
   // mid-fast) — otherwise the first tick after that would fire one nudge
   // per hour already elapsed.
-  onStartedAtChanged: lastNotifiedFastHour = fasting ? Math.floor(elapsedHours) : 0
-  onLastEndChanged: lastNotifiedEatingHour = hasEatingHistory ? Math.floor(eatingElapsedHours) : 0
+  onStartedAtChanged: {
+    reseedNudges()
+    cancelEditStart()
+  }
+  onLastEndChanged: reseedNudges()
   // Leaving idle can hand the eating window a hours-old anchor without lastEnd
   // itself changing, so reseed here too or the next tick replays every hour of
   // it as a notification.
-  onIdleChanged: {
-    lastNotifiedFastHour = fasting ? Math.floor(elapsedHours) : 0
-    lastNotifiedEatingHour = hasEatingHistory ? Math.floor(eatingElapsedHours) : 0
-  }
+  onIdleChanged: reseedNudges()
 
   // Live 1s tick drives both the fasting countup and the eating-window
   // countup; the CLI round-trip only happens on open, on actions, and every
@@ -263,6 +400,14 @@ Panel {
 
   Process {
     id: startProc
+    onExited: function(exitCode) {
+      if (exitCode !== 0) {
+        if (root.editingStart && command[1] === "started") root.startSaveFailed = true
+        // A refusal usually means this bar's picture of the state is stale.
+        root.refresh()
+      }
+      Qt.callLater(root.runQueuedAction)
+    }
     stdout: StdioCollector {
       waitForEnd: true
       onStreamFinished: root.applyStatus(text)
@@ -364,6 +509,7 @@ Panel {
     PanelKeyCatcher {
       id: keyCatcher
       anchors.fill: parent
+      blocked: root.editingStart
       onCloseRequested: root.close()
 
       ScrollView {
@@ -464,6 +610,137 @@ Panel {
                 font.bold: true
                 width: parent.width
                 elide: Text.ElideRight
+              }
+
+              Row {
+                visible: root.fasting && !root.editingStart
+                spacing: Style.space(6)
+
+                Text {
+                  anchors.verticalCenter: parent.verticalCenter
+                  textFormat: Text.PlainText
+                  text: "Started " + (root.dayLabel(root.startedAt) === "today" ? "" : root.dayLabel(root.startedAt) + " ")
+                    + root.clockLabel(root.startedAt)
+                  color: Qt.darker(root.bar.foreground, 1.4)
+                  font.family: root.bar.fontFamily
+                  font.pixelSize: Style.font.caption
+                }
+
+                PanelActionButton {
+                  anchors.verticalCenter: parent.verticalCenter
+                  iconText: "\uf040" // pencil
+                  tooltipText: "Edit start time"
+                  foreground: root.bar.foreground
+                  fontFamily: root.bar.fontFamily
+                  fontSize: Style.font.caption
+                  onClicked: root.beginEditStart()
+                }
+              }
+
+              Column {
+                visible: root.editingStart
+                width: parent.width
+                spacing: Style.space(4)
+
+                Row {
+                  spacing: Style.spacing.xs
+
+                  TextField {
+                    id: startField
+                    width: Style.space(64)
+                    anchors.verticalCenter: parent.verticalCenter
+                    placeholderText: "HH:MM"
+                    foreground: root.bar.foreground
+                    font.family: root.bar.fontFamily
+                    font.pixelSize: Style.font.caption
+                    onTextChanged: if (root.editingStart) {
+                      root.startDraft = text
+                      root.startShift = 0
+                      root.startSaveFailed = false
+                    }
+                    Keys.onPressed: function(event) {
+                      if (event.key === Qt.Key_Escape) {
+                        root.cancelEditStart()
+                        event.accepted = true
+                      } else if (event.key === Qt.Key_Return || event.key === Qt.Key_Enter) {
+                        root.saveStart()
+                        event.accepted = true
+                      }
+                    }
+                  }
+
+                  Button {
+                    anchors.verticalCenter: parent.verticalCenter
+                    text: "Save"
+                    fontSize: Style.font.caption
+                    foreground: root.bar.foreground
+                    fontFamily: root.bar.fontFamily
+                    horizontalPadding: Style.spacing.sm
+                    bordered: true
+                    enabled: root.draftStart !== 0 && !startProc.running
+                    opacity: enabled ? 1.0 : 0.5
+                    onClicked: root.saveStart()
+                  }
+
+                  Button {
+                    anchors.verticalCenter: parent.verticalCenter
+                    text: "Cancel"
+                    fontSize: Style.font.caption
+                    foreground: root.bar.foreground
+                    fontFamily: root.bar.fontFamily
+                    horizontalPadding: Style.spacing.sm
+                    bordered: true
+                    onClicked: root.cancelEditStart()
+                  }
+                }
+
+                Row {
+                  id: previewRow
+                  width: parent.width
+                  spacing: Style.spacing.xs
+                  readonly property bool steppable: !root.startSaveFailed && root.draftStart !== 0
+                    && root.startOptions.list.length > 1
+
+                  PanelActionButton {
+                    id: earlierButton
+                    visible: previewRow.steppable
+                    enabled: root.startIndex > 0
+                    iconText: "\uf053" // chevron left
+                    tooltipText: "Earlier day"
+                    foreground: root.bar.foreground
+                    fontFamily: root.bar.fontFamily
+                    fontSize: Style.font.caption
+                    onClicked: root.startShift -= 1
+                  }
+
+                  Text {
+                    width: previewRow.steppable
+                      ? previewRow.width - earlierButton.width - laterButton.width - previewRow.spacing * 2
+                      : previewRow.width
+                    anchors.verticalCenter: parent.verticalCenter
+                    wrapMode: Text.WordWrap
+                    textFormat: Text.PlainText
+                    text: root.startSaveFailed ? "Couldn't save that time."
+                      : root.draftStart === 0 ? "Enter a past time as HH:MM, after your last fast ended."
+                      : "→ " + root.dayLabel(root.draftStart) + " " + root.clockLabel(root.draftStart)
+                        + " · " + root.formatHm((root.nowEpoch - root.draftStart) / 3600) + " fasted"
+                    color: Qt.darker(root.bar.foreground, 1.4)
+                    font.family: root.bar.fontFamily
+                    font.pixelSize: Style.font.caption
+                  }
+
+                  PanelActionButton {
+                    id: laterButton
+                    visible: previewRow.steppable
+                    enabled: root.startIndex < root.startOptions.list.length - 1
+                    iconText: "\uf054" // chevron right
+                    tooltipText: "Later day"
+                    foreground: root.bar.foreground
+                    fontFamily: root.bar.fontFamily
+                    fontSize: Style.font.caption
+                    onClicked: root.startShift += 1
+                  }
+                }
               }
 
               Text {
