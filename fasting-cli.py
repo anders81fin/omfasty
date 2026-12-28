@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""State + history backend for the anko11.fasting Omarchy plugin.
+"""State + history backend for the anders81fin.omfasty Omarchy plugin.
 
 Usage:
   fasting-cli.py start <hours>     start a fast (no-op if already fasting)
